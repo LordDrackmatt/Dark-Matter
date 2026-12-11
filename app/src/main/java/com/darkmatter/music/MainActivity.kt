@@ -9,11 +9,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -22,523 +20,455 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.delay
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
 
-private val Background = Color(0xFF090B12)
-private val SurfaceDark = Color(0xFF151925)
-private val Accent = Color(0xFF9B6CFF)
-private val Muted = Color(0xFF9AA3B5)
-private const val PREFS_NAME = "dark_matter_project"
-private const val KEY_PROJECT = "project_name"
-private const val KEY_TRACKS = "track_uris"
+private val Bg = Color(0xFF090B12)
+private val Panel = Color(0xFF151925)
+private val Purple = Color(0xFF9B6CFF)
+private val Grey = Color(0xFF9AA3B5)
+private const val PREFS = "dark_matter_projects_v4"
+private const val PROJECTS = "projects_json"
+private const val ACTIVE = "active_project"
 
-private data class AudioTrack(val name: String, val uri: Uri)
-private data class TrackMix(val volume: Float = 0.8f, val muted: Boolean = false, val solo: Boolean = false)
+private data class Track(val name: String, val uri: Uri, val midi: Boolean = false)
+private data class Mix(val volume: Float = .8f, val muted: Boolean = false, val solo: Boolean = false)
 
 class MainActivity : ComponentActivity() {
     private val players = linkedMapOf<String, MediaPlayer>()
-    private var isPlaying by mutableStateOf(false)
+    private var playing by mutableStateOf(false)
+    private var playPosition by mutableLongStateOf(0L)
+    private var totalDuration by mutableLongStateOf(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            DarkMatterApp(
-                isPlaying = isPlaying,
-                onPlayAll = { tracks -> playTracks(tracks) },
-                onStop = { stopPlayers() },
-                onUpdateMix = { volumes -> updateMix(volumes) }
-            )
+            DarkMatterApp(playing, playPosition, totalDuration,
+                { list, from -> startTracks(list, from) }, { stopTracks() },
+                { seekTracks(it) }, { updateMix(it) }, { readPosition() },
+                { p, d -> playPosition = p; if (d > totalDuration) totalDuration = d })
         }
     }
 
-    private fun playTracks(tracks: List<Pair<Uri, Float>>) {
-        stopPlayers()
+    private fun startTracks(tracks: List<Pair<Uri, Float>>, from: Long) {
+        stopTracks()
+        totalDuration = 0L
         tracks.forEach { (uri, volume) ->
-            val key = uri.toString()
             runCatching {
-                val player = MediaPlayer()
-                player.setDataSource(this, uri)
-                player.setVolume(volume, volume)
-                player.setOnCompletionListener { finished ->
-                    runCatching { finished.release() }
-                    players.remove(key)
-                    isPlaying = players.isNotEmpty()
+                val mp = MediaPlayer()
+                mp.setDataSource(this, uri)
+                mp.setVolume(volume, volume)
+                players[uri.toString()] = mp
+                mp.setOnPreparedListener { player ->
+                    val d = player.duration.toLong()
+                    if (d > totalDuration) totalDuration = d
+                    if (from > 0) runCatching { player.seekTo(from.coerceAtMost(d).toInt()) }
+                    runCatching { player.start() }
+                    playing = players.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
                 }
-                player.prepare()
-                players[key] = player
+                mp.setOnCompletionListener { player ->
+                    runCatching { player.release() }
+                    players.remove(uri.toString())
+                    playing = players.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
+                }
+                mp.prepareAsync()
             }
         }
-        // All players are prepared first; start calls are issued consecutively.
-        players.values.toList().forEach { player -> runCatching { player.start() } }
-        isPlaying = players.values.any { player -> runCatching { player.isPlaying }.getOrDefault(false) }
     }
+
+    private fun readPosition(): Long =
+        players.values.firstNotNullOfOrNull { runCatching { it.currentPosition.toLong() }.getOrNull() } ?: 0L
 
     private fun updateMix(volumes: Map<String, Float>) {
         players.forEach { (key, player) ->
-            val volume = (volumes[key] ?: 0f).coerceIn(0f, 1f)
-            runCatching { player.setVolume(volume, volume) }
+            val v = (volumes[key] ?: 0f).coerceIn(0f, 1f)
+            runCatching { player.setVolume(v, v) }
         }
     }
 
-    private fun stopPlayers() {
-        players.values.toList().forEach { player ->
-            runCatching { if (player.isPlaying) player.stop() }
-            runCatching { player.release() }
+    private fun seekTracks(position: Long) {
+        playPosition = position.coerceAtLeast(0)
+        players.values.forEach { runCatching { it.seekTo(playPosition.toInt()) } }
+    }
+
+    private fun stopTracks() {
+        players.values.toList().forEach {
+            runCatching { if (it.isPlaying) it.stop() }
+            runCatching { it.release() }
         }
         players.clear()
-        isPlaying = false
+        playing = false
+        playPosition = 0L
     }
 
-    override fun onDestroy() {
-        stopPlayers()
-        super.onDestroy()
-    }
+    override fun onDestroy() { stopTracks(); super.onDestroy() }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DarkMatterApp(
-    isPlaying: Boolean,
-    onPlayAll: (List<Pair<Uri, Float>>) -> Unit,
-    onStop: () -> Unit,
-    onUpdateMix: (Map<String, Float>) -> Unit
+    playing: Boolean, position: Long, duration: Long,
+    onPlay: (List<Pair<Uri, Float>>, Long) -> Unit, onStop: () -> Unit,
+    onSeek: (Long) -> Unit, onMix: (Map<String, Float>) -> Unit,
+    onReadPosition: () -> Long, onPosition: (Long, Long) -> Unit
 ) {
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE) }
-    var selectedPage by remember { mutableStateOf("Inicio") }
-    var projectName by remember { mutableStateOf(prefs.getString(KEY_PROJECT, "Mi primer proyecto") ?: "Mi primer proyecto") }
-    var showProjectDialog by remember { mutableStateOf(false) }
-    var projectDraft by remember { mutableStateOf("") }
-    val tracks = remember {
-        mutableStateListOf<AudioTrack>().apply {
-            val saved = runCatching { JSONArray(prefs.getString(KEY_TRACKS, "[]") ?: "[]") }.getOrNull()
-            if (saved != null) {
-                for (i in 0 until saved.length()) {
-                    val uriText = saved.optString(i)
-                    val uri = runCatching { Uri.parse(uriText) }.getOrNull()
-                    if (uri != null) add(AudioTrack(uri.lastPathSegment?.substringAfterLast('/') ?: "Audio importado", uri))
+    val prefs = remember { context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE) }
+    var page by remember { mutableStateOf("Inicio") }
+    val projectMap = remember {
+        mutableStateMapOf<String, MutableList<Track>>().apply {
+            prefs.getString(PROJECTS, null)?.let { raw -> runCatching {
+                val obj = JSONObject(raw)
+                obj.keys().forEach { name ->
+                    val a = obj.getJSONArray(name)
+                    this[name] = MutableList(a.length()) { i ->
+                        val x = a.getJSONObject(i)
+                        Track(x.getString("name"), Uri.parse(x.getString("uri")), x.optBoolean("midi"))
+                    }
                 }
-            }
+            } }
+            if (isEmpty()) this["Mi primer proyecto"] = mutableListOf()
+        }
+    }
+    var active by remember { mutableStateOf(prefs.getString(ACTIVE, projectMap.keys.first()) ?: projectMap.keys.first()) }
+    if (!projectMap.containsKey(active)) active = projectMap.keys.first()
+    val tracks = remember(active) { mutableStateListOf<Track>().apply { addAll(projectMap[active].orEmpty()) } }
+    var showNew by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf("") }
+    var showProjects by remember { mutableStateOf(false) }
+    var mixRefresh by remember { mutableIntStateOf(0) }
+
+    fun persist() {
+        val root = JSONObject()
+        projectMap.forEach { (name, list) ->
+            root.put(name, JSONArray().apply {
+                list.forEach { t -> put(JSONObject().put("name", t.name).put("uri", t.uri.toString()).put("midi", t.midi)) }
+            })
+        }
+        prefs.edit().putString(PROJECTS, root.toString()).putString(ACTIVE, active).apply()
+    }
+    fun saveTracks() { projectMap[active] = tracks.toMutableList(); persist() }
+
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        uris.forEach { uri ->
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            if (tracks.none { it.uri == uri }) tracks.add(Track(uri.lastPathSegment?.substringAfterLast('/') ?: "Audio importado", uri))
+        }
+        saveTracks()
+        if (uris.isNotEmpty()) page = "Editor"
+    }
+    val midiPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            val parts = runCatching {
+                val bytes = context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                splitMidiByChannel(bytes, File(context.filesDir, "midi_parts").apply { mkdirs() })
+            }.getOrElse { emptyList() }
+            if (parts.isEmpty()) tracks.add(Track("MIDI sin separar · ${uri.lastPathSegment ?: "archivo"}", uri, true))
+            else parts.forEach { tracks.add(Track(it.first, Uri.fromFile(it.second), true)) }
+            saveTracks()
+            page = "Editor"
         }
     }
 
-    fun saveProject() {
-        val array = JSONArray()
-        tracks.forEach { array.put(it.uri.toString()) }
-        prefs.edit().putString(KEY_PROJECT, projectName).putString(KEY_TRACKS, array.toString()).apply()
+    LaunchedEffect(playing) {
+        while (playing) { onPosition(onReadPosition(), duration); delay(180) }
     }
+    LaunchedEffect(tracks.size, active, mixRefresh) { saveTracks() }
 
-    LaunchedEffect(projectName, tracks.size, tracks.map { it.uri.toString() }) { saveProject() }
-
-    val audioPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { selectedUris ->
-        selectedUris.forEach { uri ->
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            if (tracks.none { it.uri == uri }) {
-                tracks.add(AudioTrack(uri.lastPathSegment?.substringAfterLast('/') ?: "Audio importado", uri))
-            }
-        }
-        if (selectedUris.isNotEmpty()) selectedPage = "Editor"
-    }
-
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = Accent, background = Background, surface = SurfaceDark,
-            onBackground = Color.White, onSurface = Color.White
-        )
-    ) {
+    MaterialTheme(colorScheme = darkColorScheme(primary = Purple, background = Bg, surface = Panel, onBackground = Color.White, onSurface = Color.White)) {
         Scaffold(
-            containerColor = Background,
-            topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text("DARK MATTER", fontWeight = FontWeight.Black, letterSpacing = 2.sp)
-                            Text("MUSIC STUDIO", color = Muted, fontSize = 10.sp, letterSpacing = 2.sp)
+            containerColor = Bg,
+            topBar = { TopAppBar(
+                title = { Column {
+                    Text("DARK MATTER", fontWeight = FontWeight.Black, letterSpacing = 2.sp)
+                    Text(active.uppercase(), color = Grey, fontSize = 10.sp, letterSpacing = 1.sp)
+                } },
+                actions = { IconButton(onClick = { showProjects = true }) { Icon(Icons.Default.FolderOpen, "Proyectos") } },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Bg, titleContentColor = Color.White)
+            ) },
+            bottomBar = { NavigationBar(containerColor = Panel) {
+                listOf("Inicio", "Editor", "IA", "Biblioteca").forEach { p ->
+                    val icon = when (p) { "Inicio" -> Icons.Default.Home; "Editor" -> Icons.Default.GraphicEq; "IA" -> Icons.Default.AutoAwesome; else -> Icons.Default.Folder }
+                    NavigationBarItem(selected = page == p, onClick = { page = p }, icon = { Icon(icon, null) }, label = { Text(p) })
+                }
+            } }
+        ) { padding ->
+            when (page) {
+                "Inicio" -> Column(Modifier.padding(padding).fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text("TU ESTUDIO MUSICAL", color = Purple, fontWeight = FontWeight.Bold)
+                    Text("Tu música.\nTu universo.", fontSize = 34.sp, fontWeight = FontWeight.Black, lineHeight = 39.sp)
+                    Text("Proyecto actual: $active", color = Grey)
+                    Button(onClick = { draft = ""; showNew = true }) { Icon(Icons.Default.Add, null); Text(" Nuevo proyecto") }
+                    OutlinedButton(onClick = { audioPicker.launch(arrayOf("audio/*")) }) { Icon(Icons.Default.UploadFile, null); Text(" Importar audio") }
+                    OutlinedButton(onClick = { midiPicker.launch(arrayOf("audio/midi", "audio/x-midi", "application/octet-stream")) }) { Icon(Icons.Default.Piano, null); Text(" Importar MIDI") }
+                    Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+                        Column(Modifier.fillMaxWidth().clickable { page = "Editor" }.padding(16.dp)) {
+                            Text("CONTINUAR", color = Purple, fontWeight = FontWeight.Bold)
+                            Text(active, fontWeight = FontWeight.Bold)
+                            Text("${tracks.size} pistas", color = Grey)
                         }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Background, titleContentColor = Color.White
-                    )
-                )
-            },
-            bottomBar = {
-                NavigationBar(containerColor = SurfaceDark) {
-                    listOf("Inicio", "Editor", "IA", "Biblioteca").forEach { page ->
-                        val icon = when (page) {
-                            "Inicio" -> Icons.Default.Home
-                            "Editor" -> Icons.Default.GraphicEq
-                            "IA" -> Icons.Default.AutoAwesome
-                            else -> Icons.Default.Folder
-                        }
-                        NavigationBarItem(
-                            selected = selectedPage == page,
-                            onClick = { selectedPage = page },
-                            icon = { Icon(icon, contentDescription = page) },
-                            label = { Text(page) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = Accent,
-                                indicatorColor = Accent.copy(alpha = 0.18f),
-                                selectedTextColor = Color.White,
-                                unselectedTextColor = Muted
-                            )
-                        )
                     }
                 }
-            }
-        ) { innerPadding ->
-            when (selectedPage) {
-                "Inicio" -> HomePage(
-                    Modifier.padding(innerPadding), projectName, tracks.size,
-                    onNewProject = { projectDraft = projectName; showProjectDialog = true },
-                    onImport = { audioPicker.launch(arrayOf("audio/*")) },
-                    onOpenEditor = { selectedPage = "Editor" }
+                "Editor" -> Editor(
+                    Modifier.padding(padding), active, tracks, playing, position, duration,
+                    { audioPicker.launch(arrayOf("audio/*")) },
+                    { midiPicker.launch(arrayOf("audio/midi", "audio/x-midi", "application/octet-stream")) },
+                    { from, vols -> onPlay(tracks.filterNot { it.midi }.map { it.uri to (vols[it.uri.toString()] ?: 0f) }, from) },
+                    onStop, onSeek, onMix,
+                    { t -> tracks.remove(t); saveTracks() }, { mixRefresh++ }
                 )
-                "Editor" -> EditorPage(
-                    Modifier.padding(innerPadding), projectName, tracks, isPlaying,
-                    onImport = { audioPicker.launch(arrayOf("audio/*")) },
-                    onPlayAll = onPlayAll, onStop = onStop, onUpdateMix = onUpdateMix,
-                    onRemove = { track -> tracks.remove(track); saveProject() }
-                )
-                "IA" -> AiPage(Modifier.padding(innerPadding))
-                else -> LibraryPage(Modifier.padding(innerPadding), projectName, tracks.size)
-            }
-        }
-
-        if (showProjectDialog) {
-            AlertDialog(
-                onDismissRequest = { showProjectDialog = false },
-                title = { Text("Nombre del proyecto") },
-                text = {
-                    OutlinedTextField(
-                        value = projectDraft, onValueChange = { projectDraft = it },
-                        label = { Text("Nombre") }, singleLine = true
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        if (projectDraft.isNotBlank()) projectName = projectDraft.trim()
-                        showProjectDialog = false
-                        selectedPage = "Editor"
-                        saveProject()
-                    }) { Text("Guardar") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showProjectDialog = false }) { Text("Cancelar") }
-                }
-            )
-        }
-    }
-}
-
-@Composable
-private fun HomePage(
-    modifier: Modifier, projectName: String, trackCount: Int,
-    onNewProject: () -> Unit, onImport: () -> Unit, onOpenEditor: () -> Unit
-) {
-    LazyColumn(
-        modifier.fillMaxSize().padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        item {
-            Text("CREA SIN LÍMITES CREATIVOS", color = Accent, fontSize = 11.sp,
-                fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-            Text("Tu música.\nTu universo.", fontSize = 34.sp, lineHeight = 39.sp,
-                fontWeight = FontWeight.Black)
-            Text("Un estudio musical en tu bolsillo.", color = Muted)
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ActionCard("Proyecto", "Crear o cambiar nombre", Icons.Default.Add,
-                    Modifier.weight(1f), onNewProject)
-                ActionCard("Importar audio", "Añade tus archivos", Icons.Default.UploadFile,
-                    Modifier.weight(1f), onImport)
-            }
-        }
-        item {
-            SectionHeading("CONTINUAR")
-            Card(
-                Modifier.fillMaxWidth().clickable(onClick = onOpenEditor),
-                colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                shape = RoundedCornerShape(18.dp)
-            ) {
-                Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.GraphicEq, null, tint = Accent, modifier = Modifier.size(36.dp))
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(projectName, fontWeight = FontWeight.Bold)
-                        Text("$trackCount pistas guardadas", color = Muted, fontSize = 12.sp)
+                "IA" -> Column(Modifier.padding(padding).fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("ESTUDIO IA", color = Purple, fontWeight = FontWeight.Bold)
+                    Text("Procesamiento remoto", fontSize = 26.sp, fontWeight = FontWeight.Black)
+                    Text("La generación musical, separación de stems y conversión avanzada MIDI requieren conectar servicios. Todavía no están activados en esta versión.", color = Grey)
+                    listOf("Crear canciones completas", "Generar voz e instrumentos", "Separar instrumentos", "Adaptar grabaciones a MIDI").forEach {
+                        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+                            Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.AutoAwesome, null, tint = Purple)
+                                Spacer(Modifier.width(10.dp)); Text(it, Modifier.weight(1f)); Text("Pendiente", color = Grey, fontSize = 10.sp)
+                            }
+                        }
                     }
-                    Icon(Icons.Default.ChevronRight, null, tint = Muted)
+                }
+                else -> Column(Modifier.padding(padding).fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("BIBLIOTECA", color = Purple, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("Tus proyectos", fontSize = 27.sp, fontWeight = FontWeight.Black)
+                    projectMap.keys.toList().forEach { name ->
+                        Card(Modifier.fillMaxWidth().clickable {
+                            saveTracks(); active = name; prefs.edit().putString(ACTIVE, name).apply(); page = "Editor"
+                        }, colors = CardDefaults.cardColors(containerColor = Panel)) {
+                            Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Folder, null, tint = Purple); Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(name, fontWeight = FontWeight.Bold)
+                                    Text("${projectMap[name]?.size ?: 0} pistas", color = Grey, fontSize = 11.sp)
+                                }
+                                if (name == active) Text("ACTUAL", color = Purple, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                    Button(onClick = { draft = ""; showNew = true }) { Text("Crear proyecto") }
                 }
             }
         }
-        item {
-            SectionHeading("HERRAMIENTAS DEL ESTUDIO")
-            FeatureRow(Icons.Default.AutoAwesome, "Generación musical IA",
-                "Canciones, voces, instrumentales, extensión y remix")
-            FeatureRow(Icons.Default.GraphicEq, "Separación de instrumentos",
-                "Voz, batería, bajo, guitarras, teclados y más")
-            FeatureRow(Icons.Default.Piano, "MIDI con sonido de referencia",
-                "Adapta grabaciones musicales a las notas MIDI")
-            FeatureRow(Icons.Default.Tune, "Mezcla y exportación",
-                "WAV, MP3 y pistas independientes")
-        }
+        if (showNew) AlertDialog(
+            onDismissRequest = { showNew = false }, title = { Text("Nuevo proyecto") },
+            text = { OutlinedTextField(value = draft, onValueChange = { draft = it }, label = { Text("Nombre del proyecto") }) },
+            confirmButton = { TextButton(onClick = {
+                val name = draft.trim()
+                if (name.isNotEmpty()) {
+                    saveTracks()
+                    if (!projectMap.containsKey(name)) projectMap[name] = mutableListOf()
+                    active = name; page = "Editor"; persist()
+                }
+                showNew = false
+            }) { Text("Crear") } },
+            dismissButton = { TextButton(onClick = { showNew = false }) { Text("Cancelar") } }
+        )
+        if (showProjects) AlertDialog(
+            onDismissRequest = { showProjects = false }, title = { Text("Cambiar de proyecto") },
+            text = { Column { projectMap.keys.forEach { name ->
+                TextButton(onClick = { saveTracks(); active = name; showProjects = false; page = "Editor" }) { Text(name) }
+            } } },
+            confirmButton = { TextButton(onClick = { showProjects = false }) { Text("Cerrar") } }
+        )
     }
 }
 
 @Composable
-private fun ActionCard(
-    title: String, subtitle: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    modifier: Modifier, onClick: () -> Unit
+private fun Editor(
+    modifier: Modifier, project: String, tracks: List<Track>, playing: Boolean,
+    position: Long, duration: Long, onImport: () -> Unit, onImportMidi: () -> Unit,
+    onPlay: (Long, Map<String, Float>) -> Unit, onStop: () -> Unit,
+    onSeek: (Long) -> Unit, onMix: (Map<String, Float>) -> Unit,
+    onRemove: (Track) -> Unit, onMixChanged: () -> Unit
 ) {
-    Card(
-        modifier.clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-        shape = RoundedCornerShape(18.dp)
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Icon(icon, null, tint = Accent, modifier = Modifier.size(28.dp))
-            Text(title, fontWeight = FontWeight.Bold)
-            Text(subtitle, color = Muted, fontSize = 11.sp)
-        }
-    }
-}
-
-@Composable
-private fun SectionHeading(text: String) {
-    Text(text, color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold,
-        letterSpacing = 1.5.sp, modifier = Modifier.padding(bottom = 9.dp))
-}
-
-@Composable
-private fun FeatureRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String
-) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-        Surface(color = Accent.copy(alpha = 0.15f), shape = RoundedCornerShape(12.dp)) {
-            Icon(icon, null, tint = Accent, modifier = Modifier.padding(11.dp).size(22.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Column {
-            Text(title, fontWeight = FontWeight.SemiBold)
-            Text(detail, color = Muted, fontSize = 11.sp)
-        }
-    }
-}
-
-@Composable
-private fun EditorPage(
-    modifier: Modifier, projectName: String, tracks: List<AudioTrack>, isPlaying: Boolean,
-    onImport: () -> Unit, onPlayAll: (List<Pair<Uri, Float>>) -> Unit, onStop: () -> Unit,
-    onUpdateMix: (Map<String, Float>) -> Unit, onRemove: (AudioTrack) -> Unit
-) {
-    val mix = remember { mutableStateMapOf<String, TrackMix>() }
+    val mix = remember { mutableStateMapOf<String, Mix>() }
     val anySolo = tracks.any { mix[it.uri.toString()]?.solo == true }
-
-    fun currentVolumes(): Map<String, Float> = tracks.associate { track ->
-        val settings = mix[track.uri.toString()] ?: TrackMix()
-        val audible = if (anySolo) settings.solo else !settings.muted
-        track.uri.toString() to if (audible) settings.volume else 0f
+    fun volumes(): Map<String, Float> = tracks.filterNot { it.midi }.associate { t ->
+        val m = mix[t.uri.toString()] ?: Mix()
+        t.uri.toString() to if ((anySolo && m.solo) || (!anySolo && !m.muted)) m.volume else 0f
     }
+    LaunchedEffect(mix.toMap(), tracks.size) { onMix(volumes()) }
+    fun time(ms: Long) = "%02d:%02d".format(ms / 60000, (ms / 1000) % 60)
 
-    fun applyMix() {
-        onUpdateMix(currentVolumes())
-    }
-
-    Column(
-        modifier.fillMaxSize().padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+    Column(modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("EDITOR MULTIPISTA", color = Accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Text(projectName, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("EDITOR MULTIPISTA", color = Purple, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(project, fontSize = 21.sp, fontWeight = FontWeight.Bold)
             }
-            FilledTonalButton(onClick = onImport) {
-                Icon(Icons.Default.Add, null)
-                Text(" Importar")
-            }
+            FilledTonalButton(onClick = onImport) { Icon(Icons.Default.Add, null); Text(" Audio") }
         }
-
-        Row(verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = {
-                    val volumes = currentVolumes()
-                    onPlayAll(tracks.map { track -> track.uri to (volumes[track.uri.toString()] ?: 0f) })
-                },
-                enabled = tracks.isNotEmpty() && !isPlaying
-            ) {
-                Icon(Icons.Default.PlayArrow, null)
-                Text(" Reproducir todo")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { onPlay(position, volumes()) }, enabled = tracks.any { !it.midi } && !playing) {
+                Icon(Icons.Default.PlayArrow, null); Text(" Play")
             }
-            OutlinedButton(onClick = onStop, enabled = isPlaying) {
-                Icon(Icons.Default.Stop, null)
-                Text(" Parar")
-            }
-            Surface(
-                color = if (isPlaying) Color(0xFF174B35) else Color(0xFF292D38),
-                shape = RoundedCornerShape(20.dp)
-            ) {
-                Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(7.dp).background(
-                        if (isPlaying) Color(0xFF45E08A) else Muted, RoundedCornerShape(50)))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (isPlaying) "REPRODUCIENDO" else "DETENIDO",
-                        color = if (isPlaying) Color(0xFF75E8A6) else Muted,
-                        fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            OutlinedButton(onClick = onStop, enabled = playing) { Icon(Icons.Default.Stop, null); Text(" Stop") }
+            Text(if (playing) "EN MARCHA" else "PARADO", color = if (playing) Color(0xFF45E08A) else Grey, fontSize = 10.sp)
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(14.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(time(position), fontWeight = FontWeight.Bold); Spacer(Modifier.weight(1f)); Text(time(duration), color = Grey)
                 }
+                Slider(
+                    value = if (duration > 0) position.toFloat().coerceIn(0f, duration.toFloat()) else 0f,
+                    onValueChange = { onSeek(it.toLong()) },
+                    valueRange = 0f..duration.coerceAtLeast(1L).toFloat(), enabled = duration > 0
+                )
+                Text("Barra de reproducción · arrastra para elegir la posición", color = Grey, fontSize = 10.sp)
             }
         }
-
-        Text("LÍNEA DE TIEMPO · VISTA DE PISTAS", color = Muted,
-            fontSize = 10.sp, fontWeight = FontWeight.Bold)
-
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(22.dp)
-        ) {
-            listOf("00:00", "00:10", "00:20", "00:30", "00:40", "00:50").forEach {
-                Text(it, color = Muted, fontSize = 10.sp)
-            }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("PISTAS", color = Grey, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = onImportMidi) { Icon(Icons.Default.Piano, null); Text("Importar MIDI") }
         }
-
         if (tracks.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.AudioFile, null, tint = Muted, modifier = Modifier.size(52.dp))
-                    Text("Tu sesión está vacía", fontWeight = FontWeight.Bold)
-                    Text("Importa audio para empezar.", color = Muted, fontSize = 12.sp)
-                    Spacer(Modifier.height(12.dp))
-                    Button(onClick = onImport) { Text("Importar archivos de audio") }
+                    Icon(Icons.Default.AudioFile, null, tint = Grey, modifier = Modifier.size(48.dp))
+                    Text("Sesión vacía", fontWeight = FontWeight.Bold)
+                    Text("Importa audio o MIDI para comenzar.", color = Grey, fontSize = 12.sp)
                 }
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(tracks, key = { it.uri.toString() }) { track ->
-                    val key = track.uri.toString()
-                    val settings = mix[key] ?: TrackMix()
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.GraphicEq, null, tint = Accent)
-                                Spacer(Modifier.width(8.dp))
-                                Text(track.name, Modifier.weight(1f), maxLines = 1,
-                                    fontWeight = FontWeight.SemiBold)
-                                IconButton(onClick = {
-                                    mix[key] = settings.copy(muted = !settings.muted)
-                                    applyMix()
-                                }) {
-                                    Icon(
-                                        if (settings.muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
-                                        contentDescription = if (settings.muted) "Activar sonido" else "Silenciar",
-                                        tint = if (settings.muted) Accent else Muted
-                                    )
+        } else LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(tracks, key = { it.uri.toString() }) { track ->
+                val key = track.uri.toString()
+                val m = mix[key] ?: Mix()
+                Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(13.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(if (track.midi) Icons.Default.Piano else Icons.Default.GraphicEq, null, tint = Purple)
+                            Spacer(Modifier.width(8.dp))
+                            Text(track.name, Modifier.weight(1f), maxLines = 1, fontWeight = FontWeight.SemiBold)
+                            if (!track.midi) {
+                                IconButton(onClick = { mix[key] = m.copy(muted = !m.muted); onMixChanged() }) {
+                                    Icon(if (m.muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp, null, tint = if (m.muted) Purple else Grey)
                                 }
-                                TextButton(onClick = {
-                                    mix[key] = settings.copy(solo = !settings.solo)
-                                    applyMix()
-                                }) {
-                                    Text(if (settings.solo) "SOLO" else "Solo",
-                                        color = if (settings.solo) Accent else Muted)
-                                }
-                                IconButton(onClick = { onRemove(track); mix.remove(key); applyMix() }) {
-                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Eliminar",
-                                        tint = Muted)
+                                TextButton(onClick = { mix[key] = m.copy(solo = !m.solo); onMixChanged() }) {
+                                    Text(if (m.solo) "SOLO" else "Solo", color = if (m.solo) Purple else Grey)
                                 }
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Vol", color = Muted, fontSize = 11.sp)
-                                Slider(
-                                    value = settings.volume,
-                                    onValueChange = {
-                                        mix[key] = settings.copy(volume = it)
-                                        applyMix()
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    valueRange = 0f..1f
-                                )
-                                Text("${(settings.volume * 100).toInt()}%",
-                                    color = Muted, fontSize = 11.sp)
+                            IconButton(onClick = { onRemove(track); mix.remove(key); onMixChanged() }) {
+                                Icon(Icons.Default.DeleteOutline, null, tint = Grey)
                             }
-                            Box(
-                                Modifier.fillMaxWidth().height(22.dp)
-                                    .background(Color(0xFF242039), RoundedCornerShape(6.dp))
-                            ) {
-                                Box(
-                                    Modifier.fillMaxWidth(0.72f).fillMaxHeight()
-                                        .background(Accent.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
-                                )
-                            }
+                        }
+                        if (track.midi) Text("Parte MIDI separada por canal · necesita un sintetizador para sonar", color = Grey, fontSize = 10.sp)
+                        else Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Vol", color = Grey, fontSize = 11.sp)
+                            Slider(value = m.volume, onValueChange = { mix[key] = m.copy(volume = it); onMixChanged() }, modifier = Modifier.weight(1f))
+                            Text("${(m.volume * 100).toInt()}%", color = Grey, fontSize = 10.sp)
                         }
                     }
                 }
             }
-            Text(
-                "El volumen, silencio y Solo se actualizan durante la reproducción. La sincronía entre pistas sigue siendo aproximada; aún faltan formas de onda y edición de clips.",
-                color = Muted, fontSize = 10.sp
-            )
         }
     }
 }
 
-@Composable
-private fun AiPage(modifier: Modifier) {
-    Column(modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("ESTUDIO IA", color = Accent, fontWeight = FontWeight.Bold, fontSize = 11.sp)
-        Text("Dale forma a tus ideas", fontSize = 27.sp, fontWeight = FontWeight.Black)
-        Text("La generación se conectará a servicios remotos para procesar proyectos largos sin bloquear el móvil.",
-            color = Muted)
-        listOf(
-            "Crear canción completa", "Generar instrumental o voz", "Ampliar una canción",
-            "Remix y transformación", "Separar instrumentos (stems)",
-            "Convertir MIDI con grabación de referencia"
-        ).forEach { feature ->
-            Card(colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                shape = RoundedCornerShape(14.dp)) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.AutoAwesome, null, tint = Accent)
-                    Spacer(Modifier.width(12.dp))
-                    Text(feature, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.weight(1f))
-                    Text("En desarrollo", color = Muted, fontSize = 10.sp)
+private data class MidiEvent(val tick: Long, val bytes: ByteArray, val order: Int)
+
+private fun splitMidiByChannel(data: ByteArray, folder: File): List<Pair<String, File>> {
+    var p = 0
+    fun u8() = data[p++].toInt() and 255
+    fun u32() = (u8() shl 24) or (u8() shl 16) or (u8() shl 8) or u8()
+    fun vlq(): Long {
+        var v = 0L
+        var b: Int
+        do { b = u8(); v = (v shl 7) or (b and 127).toLong() } while (b and 128 != 0)
+        return v
+    }
+    if (data.size < 14 || String(data, 0, 4) != "MThd") return emptyList()
+    p = 4
+    val header = u32()
+    if (header < 6 || p + header > data.size) return emptyList()
+    u8(); u8() // format
+    val trackCount = (u8() shl 8) or u8()
+    val division = (u8() shl 8) or u8()
+    p = 8 + header
+    val channels = (0..15).associateWith { mutableListOf<MidiEvent>() }
+    val programs = IntArray(16)
+    val globals = mutableListOf<MidiEvent>()
+    var order = 0
+    repeat(trackCount) {
+        if (p + 8 > data.size || String(data, p, 4) != "MTrk") return@repeat
+        p += 4
+        val end = (p + u32()).coerceAtMost(data.size)
+        var tick = 0L
+        var running = 0
+        while (p < end) {
+            tick += vlq()
+            var status = u8()
+            if (status < 128) {
+                if (running == 0) break
+                p--; status = running
+            } else if (status < 240) running = status
+            when {
+                status == 255 -> {
+                    val type = u8()
+                    val n = vlq().toInt()
+                    if (n < 0 || p + n > end) break
+                    val payload = data.copyOfRange(p, p + n); p += n
+                    if (type == 0x51 || type == 0x58 || type == 0x59) {
+                        globals.add(MidiEvent(tick, byteArrayOf(255.toByte(), type.toByte()) + encodeVlq(n.toLong()) + payload, order++))
+                    }
+                    if (type == 0x2F) break
                 }
+                status == 240 || status == 247 -> { val n = vlq().toInt(); p = (p + n).coerceAtMost(end) }
+                status in 128..239 -> {
+                    val kind = status and 240
+                    val n = if (kind == 0xC0 || kind == 0xD0) 1 else 2
+                    if (p + n > end) break
+                    val bytes = ByteArray(n) { u8().toByte() }
+                    val ch = status and 15
+                    if (kind == 0xC0) programs[ch] = bytes[0].toInt() and 127
+                    channels.getValue(ch).add(MidiEvent(tick, byteArrayOf(status.toByte()) + bytes, order++))
+                }
+                else -> break
             }
         }
+        p = end
     }
+    val gm = listOf("Piano", "Bright Piano", "Electric Piano", "Honky-tonk Piano", "Electric Piano 2", "Harpsichord", "Clavinet", "Celesta", "Glockenspiel", "Music Box", "Vibraphone", "Marimba", "Xylophone", "Tubular Bells", "Dulcimer", "Drawbar Organ", "Percussive Organ", "Rock Organ", "Church Organ", "Reed Organ", "Accordion", "Harmonica", "Tango Accordion", "Nylon Guitar", "Steel Guitar", "Jazz Guitar", "Clean Guitar", "Muted Guitar", "Overdriven Guitar", "Distortion Guitar", "Guitar Harmonics", "Acoustic Bass", "Finger Bass", "Pick Bass", "Fretless Bass", "Slap Bass 1", "Slap Bass 2", "Synth Bass 1", "Synth Bass 2", "Violin", "Viola", "Cello", "Contrabass", "Tremolo Strings", "Pizzicato Strings", "Harp", "Timpani", "Strings", "Synth Strings", "Choir", "Voice", "Trumpet", "Trombone", "Tuba", "Muted Trumpet", "French Horn", "Brass Section", "Synth Brass", "Soprano Sax", "Alto Sax", "Tenor Sax", "Baritone Sax", "Oboe", "English Horn", "Bassoon", "Clarinet", "Piccolo", "Flute", "Recorder", "Pan Flute", "Blown Bottle", "Shakuhachi", "Whistle", "Ocarina")
+    val result = mutableListOf<Pair<String, File>>()
+    channels.forEach { (ch, events) ->
+        if (events.isNotEmpty()) {
+            val all = (globals + events).sortedWith(compareBy<MidiEvent> { it.tick }.thenBy { it.order }).toMutableList()
+            all.add(MidiEvent((all.maxOfOrNull { it.tick } ?: 0L) + 1, byteArrayOf(255.toByte(), 0x2F, 0), Int.MAX_VALUE))
+            val trackOut = ByteArrayOutputStream()
+            var previous = 0L
+            all.forEach { e -> trackOut.write(encodeVlq((e.tick - previous).coerceAtLeast(0))); trackOut.write(e.bytes); previous = e.tick }
+            val body = trackOut.toByteArray()
+            val out = ByteArrayOutputStream()
+            out.write("MThd".toByteArray()); out.write(int32(6))
+            out.write(byteArrayOf(0, 0, 0, 1, (division shr 8).toByte(), division.toByte()))
+            out.write("MTrk".toByteArray()); out.write(int32(body.size)); out.write(body)
+            val instrument = if (ch == 9) "Batería" else gm.getOrNull(programs[ch]) ?: "Instrumento ${programs[ch] + 1}"
+            val file = File(folder, "midi_${ch}_${System.nanoTime()}.mid")
+            file.writeBytes(out.toByteArray())
+            result.add("$instrument · canal ${ch + 1}" to file)
+        }
+    }
+    return result
 }
 
-@Composable
-private fun LibraryPage(modifier: Modifier, projectName: String, trackCount: Int) {
-    Column(modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("BIBLIOTECA", color = Accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-        Text("Tus proyectos", fontSize = 27.sp, fontWeight = FontWeight.Black)
-        Card(colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-            shape = RoundedCornerShape(16.dp)) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text(projectName, fontWeight = FontWeight.Bold)
-                Text("$trackCount archivos guardados en este proyecto", color = Muted, fontSize = 12.sp)
-            }
-        }
-        Text("El proyecto se recupera al volver a abrir la aplicación. La gestión de varios proyectos se añadirá en una fase posterior.",
-            color = Muted, fontSize = 12.sp)
-    }
+private fun encodeVlq(value: Long): ByteArray {
+    var v = value.coerceAtLeast(0)
+    val b = ByteArray(5)
+    var i = 4
+    b[i] = (v and 127).toByte()
+    v = v shr 7
+    while (v > 0 && i > 0) { i--; b[i] = ((v and 127) or 128).toByte(); v = v shr 7 }
+    return b.copyOfRange(i, 5)
 }
+
+private fun int32(v: Int) = byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
