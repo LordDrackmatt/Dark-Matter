@@ -40,14 +40,17 @@ private data class AudioTrack(val name: String, val uri: Uri)
 private data class TrackMix(val volume: Float = 0.8f, val muted: Boolean = false, val solo: Boolean = false)
 
 class MainActivity : ComponentActivity() {
-    private val players = mutableListOf<MediaPlayer>()
+    private val players = linkedMapOf<String, MediaPlayer>()
+    private var isPlaying by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             DarkMatterApp(
+                isPlaying = isPlaying,
                 onPlayAll = { tracks -> playTracks(tracks) },
-                onStop = { stopPlayers() }
+                onStop = { stopPlayers() },
+                onUpdateMix = { volumes -> updateMix(volumes) }
             )
         }
     }
@@ -55,28 +58,39 @@ class MainActivity : ComponentActivity() {
     private fun playTracks(tracks: List<Pair<Uri, Float>>) {
         stopPlayers()
         tracks.forEach { (uri, volume) ->
+            val key = uri.toString()
             runCatching {
                 val player = MediaPlayer()
                 player.setDataSource(this, uri)
                 player.setVolume(volume, volume)
                 player.setOnCompletionListener { finished ->
                     runCatching { finished.release() }
-                    players.remove(finished)
+                    players.remove(key)
+                    isPlaying = players.isNotEmpty()
                 }
                 player.prepare()
-                players.add(player)
+                players[key] = player
             }
         }
-        // Each player is prepared before playback begins; starts are issued consecutively.
-        players.toList().forEach { player -> runCatching { player.start() } }
+        // All players are prepared first; start calls are issued consecutively.
+        players.values.toList().forEach { player -> runCatching { player.start() } }
+        isPlaying = players.values.any { player -> runCatching { player.isPlaying }.getOrDefault(false) }
+    }
+
+    private fun updateMix(volumes: Map<String, Float>) {
+        players.forEach { (key, player) ->
+            val volume = (volumes[key] ?: 0f).coerceIn(0f, 1f)
+            runCatching { player.setVolume(volume, volume) }
+        }
     }
 
     private fun stopPlayers() {
-        players.toList().forEach { player ->
+        players.values.toList().forEach { player ->
             runCatching { if (player.isPlaying) player.stop() }
             runCatching { player.release() }
         }
         players.clear()
+        isPlaying = false
     }
 
     override fun onDestroy() {
@@ -88,8 +102,10 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DarkMatterApp(
+    isPlaying: Boolean,
     onPlayAll: (List<Pair<Uri, Float>>) -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    onUpdateMix: (Map<String, Float>) -> Unit
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE) }
@@ -188,9 +204,9 @@ private fun DarkMatterApp(
                     onOpenEditor = { selectedPage = "Editor" }
                 )
                 "Editor" -> EditorPage(
-                    Modifier.padding(innerPadding), projectName, tracks,
+                    Modifier.padding(innerPadding), projectName, tracks, isPlaying,
                     onImport = { audioPicker.launch(arrayOf("audio/*")) },
-                    onPlayAll = onPlayAll, onStop = onStop,
+                    onPlayAll = onPlayAll, onStop = onStop, onUpdateMix = onUpdateMix,
                     onRemove = { track -> tracks.remove(track); saveProject() }
                 )
                 "IA" -> AiPage(Modifier.padding(innerPadding))
@@ -323,12 +339,22 @@ private fun FeatureRow(
 
 @Composable
 private fun EditorPage(
-    modifier: Modifier, projectName: String, tracks: List<AudioTrack>, onImport: () -> Unit,
-    onPlayAll: (List<Pair<Uri, Float>>) -> Unit, onStop: () -> Unit,
-    onRemove: (AudioTrack) -> Unit
+    modifier: Modifier, projectName: String, tracks: List<AudioTrack>, isPlaying: Boolean,
+    onImport: () -> Unit, onPlayAll: (List<Pair<Uri, Float>>) -> Unit, onStop: () -> Unit,
+    onUpdateMix: (Map<String, Float>) -> Unit, onRemove: (AudioTrack) -> Unit
 ) {
     val mix = remember { mutableStateMapOf<String, TrackMix>() }
     val anySolo = tracks.any { mix[it.uri.toString()]?.solo == true }
+
+    fun currentVolumes(): Map<String, Float> = tracks.associate { track ->
+        val settings = mix[track.uri.toString()] ?: TrackMix()
+        val audible = if (anySolo) settings.solo else !settings.muted
+        track.uri.toString() to if (audible) settings.volume else 0f
+    }
+
+    fun applyMix() {
+        onUpdateMix(currentVolumes())
+    }
 
     Column(
         modifier.fillMaxSize().padding(14.dp),
@@ -345,24 +371,35 @@ private fun EditorPage(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
-                    val active = tracks.mapNotNull { track ->
-                        val settings = mix[track.uri.toString()] ?: TrackMix()
-                        val audible = if (anySolo) settings.solo else !settings.muted
-                        if (audible) track.uri to settings.volume else null
-                    }
-                    onPlayAll(active)
+                    val volumes = currentVolumes()
+                    onPlayAll(tracks.map { track -> track.uri to (volumes[track.uri.toString()] ?: 0f) })
                 },
-                enabled = tracks.isNotEmpty()
+                enabled = tracks.isNotEmpty() && !isPlaying
             ) {
                 Icon(Icons.Default.PlayArrow, null)
                 Text(" Reproducir todo")
             }
-            OutlinedButton(onClick = onStop) {
+            OutlinedButton(onClick = onStop, enabled = isPlaying) {
                 Icon(Icons.Default.Stop, null)
                 Text(" Parar")
+            }
+            Surface(
+                color = if (isPlaying) Color(0xFF174B35) else Color(0xFF292D38),
+                shape = RoundedCornerShape(20.dp)
+            ) {
+                Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(7.dp).background(
+                        if (isPlaying) Color(0xFF45E08A) else Muted, RoundedCornerShape(50)))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isPlaying) "REPRODUCIENDO" else "DETENIDO",
+                        color = if (isPlaying) Color(0xFF75E8A6) else Muted,
+                        fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
 
@@ -408,20 +445,22 @@ private fun EditorPage(
                                     fontWeight = FontWeight.SemiBold)
                                 IconButton(onClick = {
                                     mix[key] = settings.copy(muted = !settings.muted)
+                                    applyMix()
                                 }) {
                                     Icon(
                                         if (settings.muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
-                                        contentDescription = "Silenciar",
+                                        contentDescription = if (settings.muted) "Activar sonido" else "Silenciar",
                                         tint = if (settings.muted) Accent else Muted
                                     )
                                 }
                                 TextButton(onClick = {
                                     mix[key] = settings.copy(solo = !settings.solo)
+                                    applyMix()
                                 }) {
                                     Text(if (settings.solo) "SOLO" else "Solo",
                                         color = if (settings.solo) Accent else Muted)
                                 }
-                                IconButton(onClick = { onRemove(track); mix.remove(key) }) {
+                                IconButton(onClick = { onRemove(track); mix.remove(key); applyMix() }) {
                                     Icon(Icons.Default.DeleteOutline, contentDescription = "Eliminar",
                                         tint = Muted)
                                 }
@@ -430,14 +469,16 @@ private fun EditorPage(
                                 Text("Vol", color = Muted, fontSize = 11.sp)
                                 Slider(
                                     value = settings.volume,
-                                    onValueChange = { mix[key] = settings.copy(volume = it) },
+                                    onValueChange = {
+                                        mix[key] = settings.copy(volume = it)
+                                        applyMix()
+                                    },
                                     modifier = Modifier.weight(1f),
                                     valueRange = 0f..1f
                                 )
                                 Text("${(settings.volume * 100).toInt()}%",
                                     color = Muted, fontSize = 11.sp)
                             }
-                            // Visual clip lane: a track lane placeholder, not yet an editable waveform.
                             Box(
                                 Modifier.fillMaxWidth().height(22.dp)
                                     .background(Color(0xFF242039), RoundedCornerShape(6.dp))
@@ -452,7 +493,7 @@ private fun EditorPage(
                 }
             }
             Text(
-                "El volumen, silencio y Solo se aplican al iniciar la reproducción. La sincronía inicial es aproximada; aún faltan formas de onda, mover/cortar clips y automatización.",
+                "El volumen, silencio y Solo se actualizan durante la reproducción. La sincronía entre pistas sigue siendo aproximada; aún faltan formas de onda y edición de clips.",
                 color = Muted, fontSize = 10.sp
             )
         }
