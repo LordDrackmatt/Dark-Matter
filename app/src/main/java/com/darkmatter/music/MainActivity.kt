@@ -381,7 +381,7 @@ private fun DarkMatterApp(
                             { midiPicker.launch(arrayOf("*/*")) },
                             { from, vols ->
                                 onPlay(
-                                    tracks.filterNot { it.midi }.map { it.uri to (vols[it.uri.toString()] ?: 0f) },
+                                    tracks.map { it.uri to (vols[it.uri.toString()] ?: 0f) },
                                     from
                                 )
                             },
@@ -738,7 +738,7 @@ private fun Editor(
 ) {
     val mix = remember { mutableStateMapOf<String, Mix>() }
     val anySolo = tracks.any { mix[it.uri.toString()]?.solo == true }
-    fun volumes(): Map<String, Float> = tracks.filterNot { it.midi }.associate { t ->
+    fun volumes(): Map<String, Float> = tracks.associate { t ->
         val m = mix[t.uri.toString()] ?: Mix()
         t.uri.toString() to if ((anySolo && m.solo) || (!anySolo && !m.muted)) m.volume else 0f
     }
@@ -757,7 +757,7 @@ private fun Editor(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Button(onClick = { onPlay(position, volumes()) }, enabled = tracks.any { !it.midi } && !playing) {
+            Button(onClick = { onPlay(position, volumes()) }, enabled = tracks.isNotEmpty() && !playing) {
                 Icon(Icons.Default.PlayArrow, null)
                 Text(" Play")
             }
@@ -809,26 +809,23 @@ private fun Editor(
                                 Icon(if (track.midi) Icons.Default.Piano else Icons.Default.GraphicEq, null, tint = Purple)
                                 Spacer(Modifier.width(8.dp))
                                 Text(track.name, Modifier.weight(1f), maxLines = 1, fontWeight = FontWeight.SemiBold)
-                                if (!track.midi) {
-                                    IconButton(onClick = { mix[key] = m.copy(muted = !m.muted); onMixChanged() }) {
-                                        Icon(if (m.muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp, null, tint = if (m.muted) Purple else Grey)
-                                    }
-                                    TextButton(onClick = { mix[key] = m.copy(solo = !m.solo); onMixChanged() }) {
-                                        Text(if (m.solo) "SOLO" else "Solo", color = if (m.solo) Purple else Grey)
-                                    }
+                                IconButton(onClick = { mix[key] = m.copy(muted = !m.muted); onMixChanged() }) {
+                                    Icon(if (m.muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp, null, tint = if (m.muted) Purple else Grey)
+                                }
+                                TextButton(onClick = { mix[key] = m.copy(solo = !m.solo); onMixChanged() }) {
+                                    Text(if (m.solo) "SOLO" else "Solo", color = if (m.solo) Purple else Grey)
                                 }
                                 IconButton(onClick = { onRemove(track); mix.remove(key); onMixChanged() }) {
                                     Icon(Icons.Default.DeleteOutline, null, tint = Grey)
                                 }
                             }
                             if (track.midi) {
-                                Text("Parte MIDI separada por canal · necesita un sintetizador para sonar", color = Grey, fontSize = 10.sp)
-                            } else {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("Vol", color = Grey, fontSize = 11.sp)
-                                    Slider(value = m.volume, onValueChange = { mix[key] = m.copy(volume = it); onMixChanged() }, modifier = Modifier.weight(1f))
-                                    Text("${(m.volume * 100).toInt()}%", color = Grey, fontSize = 10.sp)
-                                }
+                                Text("Pista MIDI · reproducción mediante el sintetizador de Android", color = Grey, fontSize = 10.sp)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Vol", color = Grey, fontSize = 11.sp)
+                                Slider(value = m.volume, onValueChange = { mix[key] = m.copy(volume = it); onMixChanged() }, modifier = Modifier.weight(1f))
+                                Text("${(m.volume * 100).toInt()}%", color = Grey, fontSize = 10.sp)
                             }
                         }
                     }
@@ -870,13 +867,14 @@ private fun splitMidiByChannel(data: ByteArray, folder: File): List<Pair<String,
     p = 8 + header
 
     val channels = (0..15).associateWith { mutableListOf<MidiEvent>() }
-    val programs = IntArray(16)
+    val channelNames = mutableMapOf<Int, String>()
     val globals = mutableListOf<MidiEvent>()
     var order = 0
 
-    repeat(trackCount) {
+    repeat(trackCount) { sourceTrackIndex ->
         if (p + 8 > data.size || String(data, p, 4) != "MTrk") return@repeat
         p += 4
+        var sourceTrackName = "Pista MIDI ${sourceTrackIndex + 1}"
         val length = u32()
         require(length >= 0) { "Longitud MIDI no válida." }
         val end = (p.toLong() + length).coerceAtMost(data.size.toLong()).toInt()
@@ -898,6 +896,10 @@ private fun splitMidiByChannel(data: ByteArray, folder: File): List<Pair<String,
                     if (n < 0 || p + n > end) break
                     val payload = data.copyOfRange(p, p + n)
                     p += n
+                    if (type == 0x03) {
+                        val decoded = runCatching { String(payload, Charsets.UTF_8).trim() }.getOrDefault("")
+                        if (decoded.isNotBlank()) sourceTrackName = decoded
+                    }
                     if (type == 0x51 || type == 0x58 || type == 0x59) {
                         globals.add(MidiEvent(tick, byteArrayOf(255.toByte(), type.toByte()) + encodeVlq(n.toLong()) + payload, order++))
                     }
@@ -914,7 +916,7 @@ private fun splitMidiByChannel(data: ByteArray, folder: File): List<Pair<String,
                     if (p + n > end) break
                     val bytes = ByteArray(n) { u8().toByte() }
                     val ch = status and 15
-                    if (kind == 0xC0) programs[ch] = bytes[0].toInt() and 127
+                    if (ch !in channelNames) channelNames[ch] = sourceTrackName
                     channels.getValue(ch).add(MidiEvent(tick, byteArrayOf(status.toByte()) + bytes, order++))
                 }
                 else -> break
@@ -941,7 +943,14 @@ private fun splitMidiByChannel(data: ByteArray, folder: File): List<Pair<String,
     val result = mutableListOf<Pair<String, File>>()
     channels.forEach { (ch, events) ->
         if (events.isNotEmpty()) {
-            val all = (globals + events).sortedWith(compareBy<MidiEvent> { it.tick }.thenBy { it.order }).toMutableList()
+            val realName = channelNames[ch]?.takeIf {
+                it.isNotBlank() && !it.startsWith("Pista MIDI ")
+            }
+            val displayName = realName ?: "Canal ${ch + 1}"
+            val nameBytes = displayName.toByteArray(Charsets.UTF_8)
+            val nameEvent = byteArrayOf(255.toByte(), 0x03) + encodeVlq(nameBytes.size.toLong()) + nameBytes
+            val all = (globals + events + MidiEvent(0L, nameEvent, -1))
+                .sortedWith(compareBy<MidiEvent> { it.tick }.thenBy { it.order }).toMutableList()
             all.add(MidiEvent((all.maxOfOrNull { it.tick } ?: 0L) + 1, byteArrayOf(255.toByte(), 0x2F, 0), Int.MAX_VALUE))
             val trackOut = ByteArrayOutputStream()
             var previous = 0L
@@ -958,10 +967,9 @@ private fun splitMidiByChannel(data: ByteArray, folder: File): List<Pair<String,
             out.write("MTrk".toByteArray())
             out.write(int32(body.size))
             out.write(body)
-            val instrument = if (ch == 9) "Batería" else gm.getOrNull(programs[ch]) ?: "Instrumento ${programs[ch] + 1}"
             val file = File(folder, "midi_${ch}_${System.nanoTime()}.mid")
             file.writeBytes(out.toByteArray())
-            result.add("$instrument · canal ${ch + 1}" to file)
+            result.add(displayName to file)
         }
     }
     return result
