@@ -22,6 +22,8 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++17", "-O2")
+                // FluidSynth Android se ha compilado con la STL compartida.
+                arguments += listOf("-DANDROID_STL=c++_shared")
             }
         }
     }
@@ -73,7 +75,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.documentfile:documentfile:1.0.1")
 
-    // FluidSynth nativo para Android (Prefab).
     implementation("net.volcanomobile.fluidsynth-android:fluidsynth-android:2.4.6")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
