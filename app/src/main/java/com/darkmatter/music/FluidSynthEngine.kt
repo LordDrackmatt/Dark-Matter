@@ -7,7 +7,10 @@ import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-/** Reproductor PCM de FluidSynth para un MIDI maestro y un SoundFont SF2. */
+/**
+ * Reproductor FluidSynth para MIDI multipista combinado y SoundFont SF2.
+ * Mantiene los nombres de métodos JNI utilizados por MainActivity.
+ */
 class FluidSynthEngine(private val sampleRate: Int = 44100) : Closeable {
     private var audioTrack: AudioTrack? = null
     private val rendering = AtomicBoolean(false)
@@ -23,87 +26,158 @@ class FluidSynthEngine(private val sampleRate: Int = 44100) : Closeable {
     external fun nativeRender(output: ShortArray, frames: Int): Int
     external fun nativeRelease()
 
-    init { System.loadLibrary("darkmatter_fluidsynth") }
+    init {
+        System.loadLibrary("darkmatter_fluidsynth")
+    }
 
     @Synchronized
     fun initialize(soundFontFile: String): Boolean {
         releaseAudioOnly()
-        val ok = nativeInit(soundFontFile, sampleRate)
-        initialized.set(ok)
+        if (initialized.getAndSet(false)) runCatching { nativeRelease() }
+
+        val ok = runCatching { nativeInit(soundFontFile, sampleRate) }.getOrDefault(false)
         if (!ok) return false
-        val minBytes = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        initialized.set(true)
+
+        val minBytes = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
         if (minBytes <= 0) {
-            nativeRelease()
             initialized.set(false)
+            runCatching { nativeRelease() }
             return false
         }
-        audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(sampleRate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-            .setBufferSizeInBytes(maxOf(minBytes * 2, sampleRate / 2))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-        return true
+
+        return try {
+            audioTrack = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minBytes * 2, sampleRate))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+                .also {
+                    if (it.state != AudioTrack.STATE_INITIALIZED) {
+                        it.release()
+                        error("Android no pudo inicializar la salida de audio.")
+                    }
+                }
+            true
+        } catch (_: Throwable) {
+            audioTrack?.release()
+            audioTrack = null
+            initialized.set(false)
+            runCatching { nativeRelease() }
+            false
+        }
     }
 
     @Synchronized
     fun loadMidi(midiFile: String): Boolean {
-        if (!initialized.get()) return false
+        if (!initialized.get() || midiFile.isBlank()) return false
         stop()
-        return nativeLoadMidi(midiFile)
+        return runCatching { nativeLoadMidi(midiFile) }.getOrDefault(false)
     }
 
     @Synchronized
     fun play(): Boolean {
-        if (!initialized.get() || audioTrack == null || !nativePlay()) return false
+        if (!initialized.get()) return false
         val track = audioTrack ?: return false
-        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
-        if (rendering.compareAndSet(false, true)) {
-            renderThread = thread(name = "DarkMatter-FluidSynth", isDaemon = true) {
-                val frames = 1024
-                val pcm = ShortArray(frames * 2)
-                while (rendering.get()) {
-                    val rendered = nativeRender(pcm, frames)
-                    if (rendered <= 0) {
-                        try { Thread.sleep(5) } catch (_: InterruptedException) { break }
-                        continue
-                    }
-                    var offset = 0
-                    val count = rendered * 2
-                    while (offset < count && rendering.get()) {
-                        val written = track.write(pcm, offset, count - offset)
-                        if (written <= 0) break
-                        offset += written
+        if (!runCatching { nativePlay() }.getOrDefault(false)) return false
+
+        return try {
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
+            if (rendering.compareAndSet(false, true)) {
+                renderThread = thread(
+                    name = "DarkMatter-FluidSynth",
+                    isDaemon = true
+                ) {
+                    val frames = 1024
+                    val pcm = ShortArray(frames * 2)
+                    while (rendering.get()) {
+                        val rendered = try {
+                            nativeRender(pcm, frames)
+                        } catch (_: Throwable) {
+                            -1
+                        }
+                        if (rendered <= 0) {
+                            try {
+                                Thread.sleep(8)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                            continue
+                        }
+
+                        var offset = 0
+                        val count = (rendered.coerceAtMost(frames)) * 2
+                        while (offset < count && rendering.get()) {
+                            val written = track.write(pcm, offset, count - offset)
+                            if (written <= 0) break
+                            offset += written
+                        }
                     }
                 }
             }
+            true
+        } catch (_: Throwable) {
+            rendering.set(false)
+            runCatching { nativeStop() }
+            false
         }
-        return true
     }
 
     @Synchronized
     fun stop() {
         rendering.set(false)
-        renderThread?.join(500)
+        renderThread?.let { worker ->
+            if (worker !== Thread.currentThread()) {
+                runCatching { worker.join(1200) }
+            }
+        }
         renderThread = null
         if (initialized.get()) runCatching { nativeStop() }
-        audioTrack?.let { t ->
-            runCatching { t.pause() }
-            runCatching { t.flush() }
-            if (t.playState != AudioTrack.PLAYSTATE_STOPPED) runCatching { t.stop() }
+
+        audioTrack?.let { track ->
+            runCatching {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
+                track.flush()
+                if (track.playState != AudioTrack.PLAYSTATE_STOPPED) track.stop()
+            }
         }
     }
 
-    fun seek(tick: Int) { if (initialized.get()) nativeSeek(tick.coerceAtLeast(0)) }
+    fun seek(tick: Int) {
+        if (initialized.get()) runCatching { nativeSeek(tick.coerceAtLeast(0)) }
+    }
+
     fun setChannelMix(channel: Int, volume: Float, muted: Boolean) {
-        if (initialized.get()) nativeSetChannelMix(channel, volume.coerceIn(0f, 1f), muted)
+        if (initialized.get()) {
+            runCatching {
+                nativeSetChannelMix(channel, volume.coerceIn(0f, 1f), muted)
+            }
+        }
     }
 
     private fun releaseAudioOnly() {
         rendering.set(false)
-        renderThread?.join(500)
+        renderThread?.let { worker ->
+            if (worker !== Thread.currentThread()) runCatching { worker.join(1200) }
+        }
         renderThread = null
-        audioTrack?.release()
+        audioTrack?.let { runCatching { it.release() } }
         audioTrack = null
     }
 
@@ -111,6 +185,6 @@ class FluidSynthEngine(private val sampleRate: Int = 44100) : Closeable {
     override fun close() {
         stop()
         releaseAudioOnly()
-        if (initialized.getAndSet(false)) nativeRelease()
+        if (initialized.getAndSet(false)) runCatching { nativeRelease() }
     }
 }
