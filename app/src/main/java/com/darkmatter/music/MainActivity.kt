@@ -45,6 +45,7 @@ private data class Mix(val volume: Float = .8f, val muted: Boolean = false, val 
 
 class MainActivity : ComponentActivity() {
     private val players = linkedMapOf<String, MediaPlayer>()
+    private var midiEngine: FluidSynthEngine? = null
     private var playing by mutableStateOf(false)
     private var playPosition by mutableLongStateOf(0L)
     private var totalDuration by mutableLongStateOf(0L)
@@ -54,7 +55,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             DarkMatterApp(
                 playing, playPosition, totalDuration,
-                { list, from -> startTracks(list, from) },
+                { list, from, sf2 -> startTracks(list, from, sf2) },
                 { stopTracks() },
                 { seekTracks(it) },
                 { updateMix(it) },
@@ -67,11 +68,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startTracks(tracks: List<Pair<Uri, Float>>, from: Long) {
+    private fun startTracks(tracks: List<Triple<Uri, Float, Boolean>>, from: Long, sf2Path: String?) {
         stopTracks()
         totalDuration = 0L
         if (tracks.isEmpty()) return
-        tracks.forEach { (uri, volume) ->
+        val midiFiles = tracks.filter { it.third }.map { File(it.first.path ?: "") }.filter { it.isFile }
+        val audioFiles = tracks.filterNot { it.third }
+        if (midiFiles.isNotEmpty()) {
+            if (sf2Path.isNullOrBlank() || !File(sf2Path).isFile) {
+                playing = false
+            } else {
+                runCatching {
+                    val master = mergeMidiFiles(midiFiles, File(cacheDir, "midi_master_${System.nanoTime()}.mid"))
+                    val engine = FluidSynthEngine()
+                    check(engine.initialize(sf2Path)) { "No se pudo cargar el SoundFont seleccionado." }
+                    check(engine.loadMidi(master.absolutePath)) { "No se pudo cargar el MIDI." }
+                    midiEngine = engine
+                    check(engine.play()) { "No se pudo iniciar FluidSynth." }
+                    playing = true
+                }.onFailure { android.util.Log.e("DarkMatter", "Error reproduciendo MIDI", it) }
+            }
+        }
+        audioFiles.forEach { (uri, volume, _) ->
             runCatching {
                 val mp = MediaPlayer()
                 mp.setDataSource(this, uri)
@@ -82,22 +100,23 @@ class MainActivity : ComponentActivity() {
                     if (d > totalDuration) totalDuration = d
                     if (from > 0) runCatching { player.seekTo(from.coerceAtMost(d).toInt()) }
                     runCatching { player.start() }
-                    playing = players.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
+                    playing = (midiEngine != null) || players.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
                 }
                 mp.setOnCompletionListener { player ->
                     runCatching { player.release() }
                     players.remove(uri.toString())
-                    playing = players.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
+                    playing = (midiEngine != null) || players.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
                 }
                 mp.setOnErrorListener { player, _, _ ->
                     runCatching { player.release() }
                     players.remove(uri.toString())
-                    playing = players.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
+                    playing = (midiEngine != null) || players.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
                     true
                 }
                 mp.prepareAsync()
             }
         }
+        if (audioFiles.isNotEmpty() && players.isNotEmpty()) playing = true
     }
 
     private fun readPosition(): Long =
@@ -123,6 +142,8 @@ class MainActivity : ComponentActivity() {
             runCatching { it.release() }
         }
         players.clear()
+        runCatching { midiEngine?.close() }
+        midiEngine = null
         playing = false
         playPosition = 0L
     }
@@ -139,7 +160,7 @@ private fun DarkMatterApp(
     playing: Boolean,
     position: Long,
     duration: Long,
-    onPlay: (List<Pair<Uri, Float>>, Long) -> Unit,
+    onPlay: (List<Triple<Uri, Float, Boolean>>, Long, String?) -> Unit,
     onStop: () -> Unit,
     onSeek: (Long) -> Unit,
     onMix: (Map<String, Float>) -> Unit,
@@ -149,6 +170,21 @@ private fun DarkMatterApp(
     val context = LocalContext.current
     val prefs = remember {
         context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+    }
+    var midiError by remember { mutableStateOf<String?>(null) }
+    var soundFontPath by remember { mutableStateOf(prefs.getString("selected_sf2_path", null)) }
+    val soundFontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                rememberPermission(uri)
+                val target = File(context.filesDir, "soundfonts").apply { mkdirs() }
+                    .resolve("selected_${System.currentTimeMillis()}.sf2")
+                context.contentResolver.openInputStream(uri)?.use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+                    ?: error("No se pudo leer el SoundFont.")
+                soundFontPath = target.absolutePath
+                prefs.edit().putString("selected_sf2_path", target.absolutePath).apply()
+            }.onFailure { midiError = it.message ?: "No se pudo importar el SoundFont." }
+        }
     }
     var page by remember { mutableStateOf("Inicio") }
     val projectMap = remember {
@@ -194,7 +230,6 @@ private fun DarkMatterApp(
     var editingProject by remember { mutableStateOf<String?>(null) }
     var renamingDraft by remember { mutableStateOf("") }
     var deletingProject by remember { mutableStateOf<String?>(null) }
-    var midiError by remember { mutableStateOf<String?>(null) }
     var mixRefresh by remember { mutableIntStateOf(0) }
 
     fun persist() {
@@ -380,11 +415,18 @@ private fun DarkMatterApp(
                             { audioPicker.launch(arrayOf("audio/*")) },
                             { midiPicker.launch(arrayOf("*/*")) },
                             { from, vols ->
-                                onPlay(
-                                    tracks.map { it.uri to (vols[it.uri.toString()] ?: 0f) },
-                                    from
-                                )
+                                if (tracks.any { it.midi } && (soundFontPath.isNullOrBlank() || !File(soundFontPath!!).isFile)) {
+                                    midiError = "Selecciona primero un SoundFont SF2 con el botón Elegir SF2."
+                                } else {
+                                    onPlay(
+                                        tracks.map { Triple(it.uri, vols[it.uri.toString()] ?: 0f, it.midi) },
+                                        from,
+                                        soundFontPath
+                                    )
+                                }
                             },
+                            { soundFontPicker.launch(arrayOf("*/*")) },
+                            soundFontPath != null,
                             onStop, onSeek, onMix,
                             { t -> tracks.remove(t); saveTracks() },
                             { mixRefresh++ }
@@ -730,6 +772,8 @@ private fun Editor(
     onImport: () -> Unit,
     onImportMidi: () -> Unit,
     onPlay: (Long, Map<String, Float>) -> Unit,
+    onChooseSoundFont: () -> Unit,
+    hasSoundFont: Boolean,
     onStop: () -> Unit,
     onSeek: (Long) -> Unit,
     onMix: (Map<String, Float>) -> Unit,
@@ -788,6 +832,10 @@ private fun Editor(
             TextButton(onClick = onImportMidi) {
                 Icon(Icons.Default.Piano, null)
                 Text("Importar MIDI")
+            }
+            TextButton(onClick = onChooseSoundFont) {
+                Icon(Icons.Default.LibraryMusic, null)
+                Text(if (hasSoundFont) "SF2 ✓" else "Elegir SF2")
             }
         }
         if (tracks.isEmpty()) {
@@ -850,6 +898,34 @@ private data class ParsedMidiTrack(
  * Track names are read across the complete source track before output is written,
  * so a name meta-event appearing after the first notes is still retained.
  */
+private fun mergeMidiFiles(files: List<File>, output: File): File {
+    require(files.isNotEmpty()) { "No hay pistas MIDI para reproducir." }
+    val chunks = mutableListOf<ByteArray>()
+    var division = 480
+    files.forEach { file ->
+        val bytes = file.readBytes()
+        require(bytes.size >= 14 && String(bytes, 0, 4, Charsets.US_ASCII) == "MThd") { "MIDI no válido: ${file.name}" }
+        val headerLength = ((bytes[4].toInt() and 255) shl 24) or ((bytes[5].toInt() and 255) shl 16) or ((bytes[6].toInt() and 255) shl 8) or (bytes[7].toInt() and 255)
+        require(headerLength >= 6 && bytes.size >= 8 + headerLength + 8) { "Cabecera MIDI truncada." }
+        division = ((bytes[12].toInt() and 255) shl 8) or (bytes[13].toInt() and 255)
+        var pos = 8 + headerLength
+        while (pos + 8 <= bytes.size) {
+            val tag = String(bytes, pos, 4, Charsets.US_ASCII)
+            val len = ((bytes[pos+4].toInt() and 255) shl 24) or ((bytes[pos+5].toInt() and 255) shl 16) or ((bytes[pos+6].toInt() and 255) shl 8) or (bytes[pos+7].toInt() and 255)
+            require(tag == "MTrk" && len >= 0 && pos.toLong() + 8L + len <= bytes.size.toLong()) { "Bloque de pista MIDI dañado." }
+            chunks.add(bytes.copyOfRange(pos, pos + 8 + len))
+            pos += 8 + len
+        }
+    }
+    require(chunks.isNotEmpty() && chunks.size <= 65535) { "El MIDI no contiene pistas reproducibles." }
+    val out = ByteArrayOutputStream()
+    out.write("MThd".toByteArray(Charsets.US_ASCII)); out.write(int32(6))
+    out.write(byteArrayOf(0, 1, (chunks.size shr 8).toByte(), chunks.size.toByte(), (division shr 8).toByte(), division.toByte()))
+    chunks.forEach { out.write(it) }
+    output.parentFile?.mkdirs(); output.writeBytes(out.toByteArray())
+    return output
+}
+
 private fun splitMidiByOriginalTrack(data: ByteArray, folder: File): List<Pair<String, File>> {
     var p = 0
 
