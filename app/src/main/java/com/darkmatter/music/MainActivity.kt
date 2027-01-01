@@ -276,7 +276,7 @@ private fun DarkMatterApp(
                     require(bytes.size >= 14 && String(bytes, 0, 4) == "MThd") {
                         "El archivo elegido no contiene una cabecera MIDI válida."
                     }
-                    val parts = splitMidiByChannel(
+                    val parts = splitMidiByOriginalTrack(
                         bytes, File(context.filesDir, "midi_parts").apply { mkdirs() }
                     )
                     bytes to parts
@@ -837,141 +837,215 @@ private fun Editor(
 
 private data class MidiEvent(val tick: Long, val bytes: ByteArray, val order: Int)
 
-private fun splitMidiByChannel(data: ByteArray, folder: File): List<Pair<String, File>> {
+private data class ParsedMidiTrack(
+    val sourceIndex: Int,
+    val name: String?,
+    val events: MutableList<MidiEvent>,
+    val hasChannelEvents: Boolean
+)
+
+/**
+ * Splits a Standard MIDI File by its original MTrk chunks, not by MIDI channel.
+ * This is important because separate musical tracks are allowed to share a channel.
+ * Track names are read across the complete source track before output is written,
+ * so a name meta-event appearing after the first notes is still retained.
+ */
+private fun splitMidiByOriginalTrack(data: ByteArray, folder: File): List<Pair<String, File>> {
     var p = 0
+
     fun u8(): Int {
         require(p < data.size) { "Archivo MIDI truncado." }
-        return data[p++].toInt() and 255
+        return data[p++].toInt() and 0xFF
     }
-    fun u32(): Int = (u8() shl 24) or (u8() shl 16) or (u8() shl 8) or u8()
+
+    fun u32(): Int {
+        return (u8() shl 24) or (u8() shl 16) or (u8() shl 8) or u8()
+    }
+
     fun vlq(): Long {
-        var v = 0L
-        var b: Int
+        var value = 0L
         var count = 0
+        var byte: Int
         do {
-            b = u8()
-            v = (v shl 7) or (b and 127).toLong()
+            byte = u8()
+            value = (value shl 7) or (byte and 0x7F).toLong()
             count++
             require(count <= 4) { "Valor MIDI no válido." }
-        } while (b and 128 != 0)
-        return v
+        } while ((byte and 0x80) != 0)
+        return value
     }
 
-    require(data.size >= 14 && String(data, 0, 4) == "MThd") { "El archivo no es un MIDI válido." }
+    require(data.size >= 14 && String(data, 0, 4, Charsets.US_ASCII) == "MThd") {
+        "El archivo elegido no contiene una cabecera MIDI válida."
+    }
+
     p = 4
-    val header = u32()
-    require(header >= 6 && p + header <= data.size) { "Cabecera MIDI dañada." }
-    u8(); u8()
+    val headerLength = u32()
+    require(headerLength >= 6 && p + headerLength <= data.size) {
+        "La cabecera MIDI está dañada."
+    }
+
+    val format = (u8() shl 8) or u8()
+    require(format == 0 || format == 1 || format == 2) { "Formato MIDI no compatible." }
     val trackCount = (u8() shl 8) or u8()
     val division = (u8() shl 8) or u8()
-    p = 8 + header
+    require(division != 0) { "La resolución temporal del MIDI no es válida." }
+    p = 8 + headerLength
 
-    val channels = (0..15).associateWith { mutableListOf<MidiEvent>() }
-    val channelNames = mutableMapOf<Int, String>()
-    val globals = mutableListOf<MidiEvent>()
-    var order = 0
+    val parsedTracks = mutableListOf<ParsedMidiTrack>()
+    val globalEvents = mutableListOf<MidiEvent>()
+    var eventOrder = 0
 
     repeat(trackCount) { sourceTrackIndex ->
-        if (p + 8 > data.size || String(data, p, 4) != "MTrk") return@repeat
+        require(p + 8 <= data.size) { "Falta una pista MIDI o está truncada." }
+        require(String(data, p, 4, Charsets.US_ASCII) == "MTrk") {
+            "La estructura de la pista MIDI ${sourceTrackIndex + 1} no es válida."
+        }
         p += 4
-        var sourceTrackName = "Pista MIDI ${sourceTrackIndex + 1}"
-        val length = u32()
-        require(length >= 0) { "Longitud MIDI no válida." }
-        val end = (p.toLong() + length).coerceAtMost(data.size.toLong()).toInt()
+
+        val chunkLength = u32()
+        require(chunkLength >= 0 && p.toLong() + chunkLength <= data.size.toLong()) {
+            "La pista MIDI ${sourceTrackIndex + 1} está truncada."
+        }
+        val end = p + chunkLength
+
         var tick = 0L
-        var running = 0
+        var runningStatus = 0
+        var trackName: String? = null
+        var hasChannelEvents = false
+        val trackEvents = mutableListOf<MidiEvent>()
+
         while (p < end) {
             tick += vlq()
+            require(p < end) { "Evento MIDI incompleto." }
+
             var status = u8()
-            if (status < 128) {
-                if (running == 0) break
+            if (status < 0x80) {
+                require(runningStatus in 0x80..0xEF) {
+                    "Estado MIDI continuo no válido en la pista ${sourceTrackIndex + 1}."
+                }
                 p--
-                status = running
-            } else if (status < 240) running = status
+                status = runningStatus
+            } else if (status in 0x80..0xEF) {
+                runningStatus = status
+            } else if (status < 0xF8) {
+                runningStatus = 0
+            }
 
             when {
-                status == 255 -> {
+                status == 0xFF -> {
                     val type = u8()
-                    val n = vlq().toInt()
-                    if (n < 0 || p + n > end) break
-                    val payload = data.copyOfRange(p, p + n)
-                    p += n
-                    if (type == 0x03) {
-                        val decoded = runCatching { String(payload, Charsets.UTF_8).trim() }.getOrDefault("")
-                        if (decoded.isNotBlank()) sourceTrackName = decoded
+                    val length = vlq().toInt()
+                    require(length >= 0 && p + length <= end) { "Evento de metadatos MIDI truncado." }
+                    val payload = data.copyOfRange(p, p + length)
+                    p += length
+
+                    when (type) {
+                        0x03 -> {
+                            val decoded = runCatching {
+                                String(payload, Charsets.UTF_8).trim('\u0000', ' ', '\t', '\r', '\n')
+                            }.getOrNull()
+                            if (!decoded.isNullOrBlank()) trackName = decoded
+                        }
+                        0x2F -> {
+                            // End-of-track is regenerated for each output file.
+                        }
+                        0x51, 0x58, 0x59 -> {
+                            val encoded = byteArrayOf(0xFF.toByte(), type.toByte()) +
+                                encodeVlq(length.toLong()) + payload
+                            globalEvents.add(MidiEvent(tick, encoded, eventOrder++))
+                        }
+                        else -> {
+                            val encoded = byteArrayOf(0xFF.toByte(), type.toByte()) +
+                                encodeVlq(length.toLong()) + payload
+                            trackEvents.add(MidiEvent(tick, encoded, eventOrder++))
+                        }
                     }
-                    if (type == 0x51 || type == 0x58 || type == 0x59) {
-                        globals.add(MidiEvent(tick, byteArrayOf(255.toByte(), type.toByte()) + encodeVlq(n.toLong()) + payload, order++))
-                    }
-                    if (type == 0x2F) break
                 }
-                status == 240 || status == 247 -> {
-                    val n = vlq().toInt()
-                    if (n < 0 || p + n > end) break
-                    p += n
+
+                status == 0xF0 || status == 0xF7 -> {
+                    val length = vlq().toInt()
+                    require(length >= 0 && p + length <= end) { "Evento SysEx MIDI truncado." }
+                    val payload = data.copyOfRange(p, p + length)
+                    p += length
+                    val encoded = byteArrayOf(status.toByte()) + encodeVlq(length.toLong()) + payload
+                    trackEvents.add(MidiEvent(tick, encoded, eventOrder++))
                 }
-                status in 128..239 -> {
-                    val kind = status and 240
-                    val n = if (kind == 0xC0 || kind == 0xD0) 1 else 2
-                    if (p + n > end) break
-                    val bytes = ByteArray(n) { u8().toByte() }
-                    val ch = status and 15
-                    if (ch !in channelNames) channelNames[ch] = sourceTrackName
-                    channels.getValue(ch).add(MidiEvent(tick, byteArrayOf(status.toByte()) + bytes, order++))
+
+                status in 0x80..0xEF -> {
+                    val command = status and 0xF0
+                    val dataLength = if (command == 0xC0 || command == 0xD0) 1 else 2
+                    require(p + dataLength <= end) { "Evento de nota o instrumento MIDI truncado." }
+                    val payload = ByteArray(dataLength) { u8().toByte() }
+                    trackEvents.add(
+                        MidiEvent(tick, byteArrayOf(status.toByte()) + payload, eventOrder++)
+                    )
+                    hasChannelEvents = true
                 }
-                else -> break
+
+                else -> {
+                    throw IllegalArgumentException(
+                        "Se ha encontrado un evento MIDI no compatible en la pista ${sourceTrackIndex + 1}."
+                    )
+                }
             }
         }
-        p = end
-    }
 
-    val gm = listOf(
-        "Piano", "Bright Piano", "Electric Piano", "Honky-tonk Piano", "Electric Piano 2", "Harpsichord",
-        "Clavinet", "Celesta", "Glockenspiel", "Music Box", "Vibraphone", "Marimba", "Xylophone",
-        "Tubular Bells", "Dulcimer", "Drawbar Organ", "Percussive Organ", "Rock Organ", "Church Organ",
-        "Reed Organ", "Accordion", "Harmonica", "Tango Accordion", "Nylon Guitar", "Steel Guitar",
-        "Jazz Guitar", "Clean Guitar", "Muted Guitar", "Overdriven Guitar", "Distortion Guitar",
-        "Guitar Harmonics", "Acoustic Bass", "Finger Bass", "Pick Bass", "Fretless Bass", "Slap Bass 1",
-        "Slap Bass 2", "Synth Bass 1", "Synth Bass 2", "Violin", "Viola", "Cello", "Contrabass",
-        "Tremolo Strings", "Pizzicato Strings", "Harp", "Timpani", "Strings", "Synth Strings", "Choir",
-        "Voice", "Trumpet", "Trombone", "Tuba", "Muted Trumpet", "French Horn", "Brass Section",
-        "Synth Brass", "Soprano Sax", "Alto Sax", "Tenor Sax", "Baritone Sax", "Oboe", "English Horn",
-        "Bassoon", "Clarinet", "Piccolo", "Flute", "Recorder", "Pan Flute", "Blown Bottle", "Shakuhachi",
-        "Whistle", "Ocarina"
-    )
+        require(p == end) { "La pista MIDI ${sourceTrackIndex + 1} tiene una longitud incorrecta." }
+        parsedTracks.add(
+            ParsedMidiTrack(sourceTrackIndex, trackName, trackEvents, hasChannelEvents)
+        )
+    }
 
     val result = mutableListOf<Pair<String, File>>()
-    channels.forEach { (ch, events) ->
-        if (events.isNotEmpty()) {
-            val realName = channelNames[ch]?.takeIf {
-                it.isNotBlank() && !it.startsWith("Pista MIDI ")
-            }
-            val displayName = realName ?: "Canal ${ch + 1}"
-            val nameBytes = displayName.toByteArray(Charsets.UTF_8)
-            val nameEvent = byteArrayOf(255.toByte(), 0x03) + encodeVlq(nameBytes.size.toLong()) + nameBytes
-            val all = (globals + events + MidiEvent(0L, nameEvent, -1))
-                .sortedWith(compareBy<MidiEvent> { it.tick }.thenBy { it.order }).toMutableList()
-            all.add(MidiEvent((all.maxOfOrNull { it.tick } ?: 0L) + 1, byteArrayOf(255.toByte(), 0x2F, 0), Int.MAX_VALUE))
-            val trackOut = ByteArrayOutputStream()
-            var previous = 0L
-            all.forEach { e ->
-                trackOut.write(encodeVlq((e.tick - previous).coerceAtLeast(0)))
-                trackOut.write(e.bytes)
-                previous = e.tick
-            }
-            val body = trackOut.toByteArray()
-            val out = ByteArrayOutputStream()
-            out.write("MThd".toByteArray())
-            out.write(int32(6))
-            out.write(byteArrayOf(0, 0, 0, 1, (division shr 8).toByte(), division.toByte()))
-            out.write("MTrk".toByteArray())
-            out.write(int32(body.size))
-            out.write(body)
-            val file = File(folder, "midi_${ch}_${System.nanoTime()}.mid")
-            file.writeBytes(out.toByteArray())
-            result.add(displayName to file)
+
+    parsedTracks.filter { it.hasChannelEvents }.forEach { sourceTrack ->
+        val displayName = sourceTrack.name
+            ?.takeIf { it.isNotBlank() }
+            ?: "Pista MIDI ${sourceTrack.sourceIndex + 1}"
+
+        val nameBytes = displayName.toByteArray(Charsets.UTF_8)
+        val nameEvent = byteArrayOf(0xFF.toByte(), 0x03) +
+            encodeVlq(nameBytes.size.toLong()) + nameBytes
+
+        val allEvents = (globalEvents +
+            sourceTrack.events +
+            MidiEvent(0L, nameEvent, -1))
+            .sortedWith(compareBy<MidiEvent> { it.tick }.thenBy { it.order })
+            .toMutableList()
+
+        val endTick = (allEvents.maxOfOrNull { it.tick } ?: 0L) + 1L
+        allEvents.add(
+            MidiEvent(endTick, byteArrayOf(0xFF.toByte(), 0x2F, 0x00), Int.MAX_VALUE)
+        )
+
+        val trackOutput = ByteArrayOutputStream()
+        var previousTick = 0L
+        allEvents.forEach { event ->
+            trackOutput.write(encodeVlq((event.tick - previousTick).coerceAtLeast(0L)))
+            trackOutput.write(event.bytes)
+            previousTick = event.tick
         }
+
+        val body = trackOutput.toByteArray()
+        val output = ByteArrayOutputStream()
+        output.write("MThd".toByteArray(Charsets.US_ASCII))
+        output.write(int32(6))
+        output.write(byteArrayOf(
+            0, 0, // Format 0: one output track
+            0, 1, // One MTrk chunk
+            (division shr 8).toByte(), division.toByte()
+        ))
+        output.write("MTrk".toByteArray(Charsets.US_ASCII))
+        output.write(int32(body.size))
+        output.write(body)
+
+        val safeIndex = sourceTrack.sourceIndex + 1
+        val file = File(folder, "midi_track_${safeIndex}_${System.nanoTime()}.mid")
+        file.writeBytes(output.toByteArray())
+        result.add(displayName to file)
     }
+
     return result
 }
 
